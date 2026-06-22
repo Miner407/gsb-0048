@@ -1,0 +1,41 @@
+# 数据库文件
+docdiff.db
+*.db
+
+# 测试运行目录
+test_run/
+
+# 输出报告目录
+output_reports/
+
+# Python 缓存
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.egg-info/
+.egg-info/
+
+# 临时报告文件
+*.tmp.md
+*.tmp.csv
+*.tmp.json
+*.temp.*
+~$*.md
+~$*.csv
+~$*.json
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# 虚拟环境
+venv/
+.venv/
+env/
+
+# 系统文件
+.DS_Store
+Thumbs.db

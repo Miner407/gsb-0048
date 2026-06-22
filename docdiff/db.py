@@ -106,6 +106,54 @@ class Database:
             CREATE INDEX IF NOT EXISTS idx_reviews_status ON diff_reviews(review_status);
             CREATE INDEX IF NOT EXISTS idx_reviews_impact ON diff_reviews(impact_level);
             CREATE INDEX IF NOT EXISTS idx_reviews_assignee ON diff_reviews(assignee);
+
+            CREATE TABLE IF NOT EXISTS review_batches (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                old_version_id INTEGER,
+                new_version_id INTEGER NOT NULL,
+                owner TEXT NOT NULL,
+                deadline DATE,
+                target_completion_rate REAL DEFAULT 1.0,
+                status TEXT DEFAULT 'active',
+                description TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (old_version_id) REFERENCES versions(id) ON DELETE SET NULL,
+                FOREIGN KEY (new_version_id) REFERENCES versions(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_batches_status ON review_batches(status);
+            CREATE INDEX IF NOT EXISTS idx_batches_owner ON review_batches(owner);
+            CREATE INDEX IF NOT EXISTS idx_batches_versions ON review_batches(old_version_id, new_version_id);
+
+            CREATE TABLE IF NOT EXISTS batch_diff_assignments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                batch_id INTEGER NOT NULL,
+                diff_id INTEGER NOT NULL,
+                assigned_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (batch_id) REFERENCES review_batches(id) ON DELETE CASCADE,
+                FOREIGN KEY (diff_id) REFERENCES diffs(id) ON DELETE CASCADE,
+                UNIQUE(batch_id, diff_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_assignments_batch ON batch_diff_assignments(batch_id);
+            CREATE INDEX IF NOT EXISTS idx_assignments_diff ON batch_diff_assignments(diff_id);
+
+            CREATE TABLE IF NOT EXISTS diff_quality (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                diff_id INTEGER NOT NULL UNIQUE,
+                risk_score INTEGER DEFAULT 0,
+                risk_level TEXT DEFAULT 'low',
+                content_length_change_ratio REAL DEFAULT 0.0,
+                is_cross_file_move INTEGER DEFAULT 0,
+                has_no_assignee INTEGER DEFAULT 0,
+                directory_weight INTEGER DEFAULT 0,
+                type_weight INTEGER DEFAULT 0,
+                level_change_weight INTEGER DEFAULT 0,
+                analyzed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (diff_id) REFERENCES diffs(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_quality_risk ON diff_quality(risk_level);
+            CREATE INDEX IF NOT EXISTS idx_quality_score ON diff_quality(risk_score);
             """)
 
     # ---------- Version ----------
@@ -326,6 +374,234 @@ class Database:
             params.append(diff_type)
 
         query += " ORDER BY d.file_path, d.id"
+
+        with self._conn() as conn:
+            rows = conn.execute(query, params).fetchall()
+            return [dict(r) for r in rows]
+
+    # ---------- Review Batches ----------
+    def create_batch(self, name: str, new_version_id: int, owner: str,
+                     old_version_id: Optional[int] = None,
+                     deadline: Optional[str] = None,
+                     target_completion_rate: float = 1.0,
+                     status: str = "active",
+                     description: str = "") -> int:
+        with self._conn() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                INSERT INTO review_batches
+                (name, old_version_id, new_version_id, owner, deadline,
+                 target_completion_rate, status, description)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, (name, old_version_id, new_version_id, owner, deadline,
+                  target_completion_rate, status, description))
+            return cursor.lastrowid
+
+    def get_batch(self, batch_id: int) -> Optional[Dict]:
+        with self._conn() as conn:
+            row = conn.execute("""
+                SELECT b.*,
+                       v_old.name as old_version_name,
+                       v_new.name as new_version_name
+                FROM review_batches b
+                LEFT JOIN versions v_old ON b.old_version_id = v_old.id
+                LEFT JOIN versions v_new ON b.new_version_id = v_new.id
+                WHERE b.id = ?
+            """, (batch_id,)).fetchone()
+            return dict(row) if row else None
+
+    def get_batch_by_name(self, name: str) -> Optional[Dict]:
+        with self._conn() as conn:
+            row = conn.execute("""
+                SELECT b.*,
+                       v_old.name as old_version_name,
+                       v_new.name as new_version_name
+                FROM review_batches b
+                LEFT JOIN versions v_old ON b.old_version_id = v_old.id
+                LEFT JOIN versions v_new ON b.new_version_id = v_new.id
+                WHERE b.name = ?
+            """, (name,)).fetchone()
+            return dict(row) if row else None
+
+    def list_batches(self) -> List[Dict]:
+        with self._conn() as conn:
+            rows = conn.execute("""
+                SELECT b.*,
+                       v_old.name as old_version_name,
+                       v_new.name as new_version_name
+                FROM review_batches b
+                LEFT JOIN versions v_old ON b.old_version_id = v_old.id
+                LEFT JOIN versions v_new ON b.new_version_id = v_new.id
+                ORDER BY b.created_at DESC
+            """).fetchall()
+            return [dict(r) for r in rows]
+
+    def update_batch(self, batch_id: int, **kwargs) -> None:
+        if not kwargs:
+            return
+        kwargs["updated_at"] = "CURRENT_TIMESTAMP"
+        set_clause = ", ".join(f"{k} = ?" for k in kwargs.keys())
+        params = list(kwargs.values()) + [batch_id]
+        with self._conn() as conn:
+            conn.execute(f"""
+                UPDATE review_batches SET {set_clause} WHERE id = ?
+            """, params)
+
+    def delete_batch(self, batch_id: int) -> None:
+        with self._conn() as conn:
+            conn.execute("DELETE FROM review_batches WHERE id = ?", (batch_id,))
+
+    # ---------- Batch Diff Assignments ----------
+    def assign_diff_to_batch(self, batch_id: int, diff_id: int) -> None:
+        with self._conn() as conn:
+            conn.execute("""
+                INSERT OR IGNORE INTO batch_diff_assignments (batch_id, diff_id)
+                VALUES (?, ?)
+            """, (batch_id, diff_id))
+
+    def unassign_diff_from_batch(self, batch_id: int, diff_id: int) -> None:
+        with self._conn() as conn:
+            conn.execute("""
+                DELETE FROM batch_diff_assignments
+                WHERE batch_id = ? AND diff_id = ?
+            """, (batch_id, diff_id))
+
+    def get_batch_diffs(self, batch_id: int) -> List[Dict]:
+        with self._conn() as conn:
+            rows = conn.execute("""
+                SELECT d.*, r.impact_level, r.assignee, r.review_status, r.comment,
+                       q.risk_score, q.risk_level
+                FROM batch_diff_assignments ba
+                JOIN diffs d ON ba.diff_id = d.id
+                LEFT JOIN diff_reviews r ON d.id = r.diff_id
+                LEFT JOIN diff_quality q ON d.id = q.diff_id
+                WHERE ba.batch_id = ?
+                ORDER BY d.file_path, d.id
+            """, (batch_id,)).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_batch_diff_ids(self, batch_id: int) -> List[int]:
+        with self._conn() as conn:
+            rows = conn.execute("""
+                SELECT diff_id FROM batch_diff_assignments WHERE batch_id = ?
+                ORDER BY diff_id
+            """, (batch_id,)).fetchall()
+            return [r["diff_id"] for r in rows]
+
+    def get_diff_batches(self, diff_id: int) -> List[Dict]:
+        with self._conn() as conn:
+            rows = conn.execute("""
+                SELECT b.* FROM batch_diff_assignments ba
+                JOIN review_batches b ON ba.batch_id = b.id
+                WHERE ba.diff_id = ?
+                ORDER BY b.created_at
+            """, (diff_id,)).fetchall()
+            return [dict(r) for r in rows]
+
+    # ---------- Batch Statistics ----------
+    def get_batch_stats(self, batch_id: int) -> Dict[str, Any]:
+        with self._conn() as conn:
+            diffs = self.get_batch_diffs(batch_id)
+            stats = {
+                "total": len(diffs),
+                "pending": 0,
+                "reviewing": 0,
+                "approved": 0,
+                "rejected": 0,
+                "resolved": 0,
+                "by_type": {},
+                "by_assignee": {}
+            }
+            for d in diffs:
+                status = d.get("review_status") or "pending"
+                stats[status] = stats.get(status, 0) + 1
+                dtype = d.get("diff_type") or "unknown"
+                stats["by_type"][dtype] = stats["by_type"].get(dtype, 0) + 1
+                assignee = d.get("assignee") or "未分配"
+                stats["by_assignee"][assignee] = stats["by_assignee"].get(assignee, 0) + 1
+            completed = stats["approved"] + stats["resolved"]
+            stats["completion_rate"] = completed / stats["total"] if stats["total"] > 0 else 0.0
+            return stats
+
+    # ---------- Diff Quality ----------
+    def upsert_quality(self, diff_id: int, **kwargs) -> None:
+        with self._conn() as conn:
+            existing = conn.execute(
+                "SELECT id FROM diff_quality WHERE diff_id = ?", (diff_id,)
+            ).fetchone()
+            kwargs["analyzed_at"] = "CURRENT_TIMESTAMP"
+            if existing:
+                set_clause = ", ".join(f"{k} = ?" for k in kwargs.keys())
+                params = list(kwargs.values()) + [diff_id]
+                conn.execute(f"""
+                    UPDATE diff_quality SET {set_clause}, analyzed_at = CURRENT_TIMESTAMP
+                    WHERE diff_id = ?
+                """, params)
+            else:
+                columns = ["diff_id"] + list(kwargs.keys())
+                placeholders = ", ".join(["?"] * len(columns))
+                params = [diff_id] + list(kwargs.values())
+                conn.execute(f"""
+                    INSERT INTO diff_quality ({', '.join(columns)})
+                    VALUES ({placeholders})
+                """, params)
+
+    def get_quality(self, diff_id: int) -> Optional[Dict]:
+        with self._conn() as conn:
+            row = conn.execute("""
+                SELECT q.*, d.*, r.impact_level, r.assignee, r.review_status, r.comment
+                FROM diff_quality q
+                JOIN diffs d ON q.diff_id = d.id
+                LEFT JOIN diff_reviews r ON d.id = r.diff_id
+                WHERE q.diff_id = ?
+            """, (diff_id,)).fetchone()
+            return dict(row) if row else None
+
+    def list_quality(self, new_version_id: Optional[int] = None,
+                     old_version_id: Optional[int] = None,
+                     batch_id: Optional[int] = None,
+                     directory: Optional[str] = None,
+                     risk_level: Optional[str] = None,
+                     no_assignee: bool = False) -> List[Dict]:
+        query = """
+            SELECT DISTINCT q.*, d.*, r.impact_level, r.assignee, r.review_status, r.comment
+            FROM diff_quality q
+            JOIN diffs d ON q.diff_id = d.id
+            LEFT JOIN diff_reviews r ON d.id = r.diff_id
+        """
+        params: List[Any] = []
+        conditions = []
+
+        if batch_id is not None:
+            query += " JOIN batch_diff_assignments ba ON d.id = ba.diff_id "
+            conditions.append("ba.batch_id = ?")
+            params.append(batch_id)
+
+        if new_version_id is not None:
+            conditions.append("d.new_version_id = ?")
+            params.append(new_version_id)
+
+        if old_version_id is not None:
+            conditions.append("d.old_version_id = ?")
+            params.append(old_version_id)
+        elif old_version_id is None and new_version_id is not None:
+            conditions.append("d.old_version_id IS NULL")
+
+        if directory:
+            conditions.append("d.file_path LIKE ?")
+            params.append(f"{directory}%")
+
+        if risk_level:
+            conditions.append("q.risk_level = ?")
+            params.append(risk_level)
+
+        if no_assignee:
+            conditions.append("(r.assignee IS NULL OR r.assignee = '')")
+
+        if conditions:
+            query += " WHERE " + " AND ".join(conditions)
+
+        query += " ORDER BY q.risk_score DESC, d.file_path, d.id"
 
         with self._conn() as conn:
             rows = conn.execute(query, params).fetchall()
